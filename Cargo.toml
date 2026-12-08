@@ -8,3 +8,7 @@ description = "SigmaOS rcu-sync component - kernel_subsystem"
 [lib]
 name = "rcu_sync"
 path = "src/lib.rs"
+
+[[bin]]
+name = "SigmaOS-rcu-sync"
+path = "src/main.rs"

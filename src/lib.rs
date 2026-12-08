@@ -1,240 +1,146 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-rcu-sync: rcu sync component model.
+//! SigmaOS-rcu-sync — RCU subsystem status.
 //!
-//! Real implementation: syncs, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Reads RCU-related sysctls (/proc/sys/kernel/*rcu*),
+//! /sys/kernel/rcu_* knobs, CONFIG_TREE_RCU/CONFIG_PREEMPT_RCU
+//! from kernel config, and stall-panic posture.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Sync {
-    pub id: String,
+/// One sysctl knob value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Knob {
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    pub value: String,
+    pub path: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
+/// Scan a sysctl dir for files whose names contain `needle`.
+pub fn scan_sysctls(dir: &str, needle: &str) -> Vec<Knob> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if !name.to_lowercase().contains(needle) {
+            continue;
+        }
+        if let Ok(v) = std::fs::read_to_string(e.path()) {
+            out.push(Knob {
+                name,
+                value: v.trim().to_string(),
+                path: e.path().display().to_string(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
 }
 
-#[derive(Debug)]
-pub enum RcuSyncError {
-    EmptySyncName,
-    DuplicateSync(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
+/// Parse kernel config for RCU flavor options.
+pub fn parse_config_rcu(config: &str) -> Vec<(String, String)> {
+    config
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("CONFIG_") && l.contains("RCU"))
+        .map(|l| {
+            let (k, v) = l.split_once('=').unwrap_or((l, ""));
+            (k.to_string(), v.to_string())
+        })
+        .collect()
 }
 
-impl fmt::Display for RcuSyncError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptySyncName => write!(f, "sync name must not be empty"),
-            Self::DuplicateSync(id) => write!(f, "duplicate sync {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+/// Detect RCU flavor from config.
+pub fn rcu_flavor(config_opts: &[(String, String)]) -> &'static str {
+    let get = |k: &str| {
+        config_opts
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    };
+    if get("CONFIG_PREEMPT_RCU") == Some("y") {
+        "preemptible (CONFIG_PREEMPT_RCU)"
+    } else if get("CONFIG_TREE_RCU") == Some("y") {
+        "tree (CONFIG_TREE_RCU)"
+    } else if get("CONFIG_TINY_RCU") == Some("y") {
+        "tiny (CONFIG_TINY_RCU)"
+    } else {
+        "unknown"
     }
 }
 
-impl std::error::Error for RcuSyncError {}
-
-pub struct RcuSync {
-    pub name: String,
-    syncs: BTreeMap<String, Sync>,
-    events: BTreeMap<String, Event>,
+/// Stall posture assessment.
+pub fn stall_assessment(knobs: &[Knob]) -> Vec<String> {
+    let mut notes = Vec::new();
+    let get = |n: &str| knobs.iter().find(|k| k.name == n).map(|k| k.value.as_str());
+    match get("max_rcu_stall_to_panic") {
+        Some("0") => notes.push("max_rcu_stall_to_panic=0 — stall will NOT panic".into()),
+        Some(v) => notes.push(format!("max_rcu_stall_to_panic={v}")),
+        None => notes.push("max_rcu_stall_to_panic knob missing".into()),
+    }
+    match get("panic_on_rcu_stall") {
+        Some("1") => notes.push("panic_on_rcu_stall=1 — any stall panics".into()),
+        Some("0") => notes.push("panic_on_rcu_stall=0".into()),
+        _ => {}
+    }
+    notes
 }
 
-impl RcuSync {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            syncs: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+/// /sys/kernel/rcu_* knob scan.
+pub fn sysfs_rcu_knobs(dir: &str) -> Vec<Knob> {
+    scan_sysctls(dir, "rcu")
+}
 
-    pub fn add_sync(&mut self, item: Sync) -> Result<(), RcuSyncError> {
-        if item.name.trim().is_empty() {
-            return Err(RcuSyncError::EmptySyncName);
-        }
-        let id = item.id.clone();
-        if self.syncs.contains_key(&id) {
-            return Err(RcuSyncError::DuplicateSync(id.clone()));
-        }
-        self.syncs.insert(id, item);
-        Ok(())
-    }
-
-    pub fn sync_count(&self) -> usize {
-        self.syncs.len()
-    }
-
-    pub fn get_sync(&self, id: &str) -> Option<&Sync> {
-        self.syncs.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), RcuSyncError> {
-        if event.subject.trim().is_empty() {
-            return Err(RcuSyncError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn syncs(&self) -> impl Iterator<Item = &Sync> {
-        self.syncs.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.syncs.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, RcuSyncError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(RcuSyncError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || RcuSyncError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_sync(Sync {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
-    }
+/// Whether expedited RCU is enabled (/sys/kernel/rcu_expedited).
+pub fn expedited_enabled(sysfs_dir: &str) -> Option<bool> {
+    std::fs::read_to_string(format!("{sysfs_dir}/rcu_expedited"))
+        .ok()
+        .map(|v| v.trim() == "1")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_sync(id: &str, name: &str) -> Sync {
-        Sync {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn config_flavor() {
+        let opts = parse_config_rcu(
+            "CONFIG_TREE_RCU=y\nCONFIG_PREEMPT_RCU=y\nCONFIG_TASKS_RCU=y\n# CONFIG_RCU_EXPERT is not set\n",
+        );
+        assert_eq!(rcu_flavor(&opts), "preemptible (CONFIG_PREEMPT_RCU)");
     }
 
     #[test]
-    fn test_create() {
-        let m = RcuSync::new("RcuSync");
-        assert_eq!(m.name, "RcuSync");
-        assert_eq!(m.sync_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn config_tiny() {
+        let opts = parse_config_rcu("CONFIG_TINY_RCU=y\n");
+        assert_eq!(rcu_flavor(&opts), "tiny (CONFIG_TINY_RCU)");
     }
 
     #[test]
-    fn test_add_sync() {
-        let mut m = RcuSync::new("RcuSync");
-        m.add_sync(sample_sync("a1", "Alpha")).unwrap();
-        assert_eq!(m.sync_count(), 1);
-        assert!(m.get_sync("a1").is_some());
+    fn stall_notes() {
+        let knobs = vec![
+            Knob {
+                name: "max_rcu_stall_to_panic".into(),
+                value: "0".into(),
+                path: "/p".into(),
+            },
+            Knob {
+                name: "panic_on_rcu_stall".into(),
+                value: "0".into(),
+                path: "/p".into(),
+            },
+        ];
+        let n = stall_assessment(&knobs);
+        assert!(n.iter().any(|s| s.contains("will NOT panic")));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = RcuSync::new("RcuSync");
-        assert!(m.add_sync(sample_sync("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = RcuSync::new("RcuSync");
-        m.add_sync(sample_sync("x", "One")).unwrap();
-        assert!(m.add_sync(sample_sync("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = RcuSync::new("RcuSync");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn knob_scan_tempdir() {
+        let d = std::env::temp_dir().join(format!("rcu-test-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("max_rcu_stall_to_panic"), "21\n").unwrap();
+        std::fs::write(d.join("other"), "x\n").unwrap();
+        let v = scan_sysctls(d.to_str().unwrap(), "rcu");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].value, "21");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
