@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-rcu-sync — RCU subsystem status.
 //!
 //! Reads RCU-related sysctls (/proc/sys/kernel/*rcu*),

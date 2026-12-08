@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use rcu_sync::*;
 
 fn main() {
