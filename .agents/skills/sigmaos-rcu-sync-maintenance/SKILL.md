@@ -1,6 +1,6 @@
 ---
 name: sigmaos-rcu-sync-maintenance
-description: Maintain SigmaOS-rcu-sync (system): rcu sync component
+description: "Maintain SigmaOS-rcu-sync (system): rcu sync component"
 ---
 
 # SigmaOS-rcu-sync Maintenance & Parity Skill
