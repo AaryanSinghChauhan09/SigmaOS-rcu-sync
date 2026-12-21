@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** rcu sync component
+- **Description:** RCU subsystem status
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-rcu-sync` · Version `0.1.0` · Kind `kernel_subsystem` · Category `Kernel`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No
