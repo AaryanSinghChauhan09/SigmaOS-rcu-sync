@@ -7,7 +7,7 @@ description = "RCU subsystem status"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["SigmaOS-rcu-sync", "sigmaos-rcu-sync"]
 depends_on = []
 
 [maturity]
