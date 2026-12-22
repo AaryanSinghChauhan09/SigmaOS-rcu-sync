@@ -4,7 +4,7 @@ rcu sync component
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `SigmaOS-rcu-sync`, `sigmaos-rcu-sync`
 - **Maturity:** Implemented
 - **Language:** rust
 
