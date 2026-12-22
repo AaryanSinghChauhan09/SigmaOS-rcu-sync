@@ -1,6 +1,6 @@
 # SigmaOS-rcu-sync
 
-- **Description:** rcu sync component
+- **Description:** RCU subsystem status
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~173 non-empty LOC
 - **Tests:** `tests/` present
